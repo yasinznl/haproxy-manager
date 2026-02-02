@@ -1,0 +1,283 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CONFIG="/etc/haproxy/haproxy.cfg"
+BACKUP_DIR="/etc/haproxy/backups"
+TMP="$(mktemp)"
+STAMP="$(date +%Y%m%d-%H%M%S)"
+
+HEADER_TEMPLATE='global
+    log /dev/log local0
+    log /dev/log local1 notice
+    daemon
+    maxconn 100000
+
+defaults
+    log global
+    mode tcp
+    option tcplog
+    option dontlognull
+
+    timeout connect 10s
+    timeout client  12h
+    timeout server  12h
+    timeout tunnel  12h
+
+    option clitcpka
+    option srvtcpka
+    retries 0
+'
+
+die()  { echo "ERROR: $*" >&2; exit 1; }
+info() { echo "INFO: $*"; }
+ok()   { echo "OK: $*"; }
+
+need_root() {
+  [[ "${EUID}" -eq 0 ]] || die "Please run as root (example: sudo haproxy-manager)."
+}
+
+have_cmd() { command -v "$1" >/dev/null 2>&1; }
+
+ensure_prereqs() {
+  mkdir -p "$BACKUP_DIR"
+  have_cmd systemctl || die "systemctl not found (systemd required)."
+  have_cmd haproxy   || die "haproxy is not installed. Install it first: apt install haproxy"
+}
+
+validate_port() {
+  local p="$1"
+  [[ "$p" =~ ^[0-9]+$ ]] || return 1
+  (( p >= 1 && p <= 65535 )) || return 1
+  return 0
+}
+
+extract_listens_only() {
+  if [[ -f "$CONFIG" ]]; then
+    awk 'BEGIN{p=0} /^listen[[:space:]]+port_[0-9]+/{p=1} {if(p) print}' "$CONFIG"
+  fi
+}
+
+write_config_with_header_and_listens() {
+  local listens="$1"
+  {
+    echo "$HEADER_TEMPLATE"
+    echo
+    [[ -n "$listens" ]] && echo "$listens"
+  } > "$TMP"
+  cp -a "$TMP" "$CONFIG"
+}
+
+backup_config() {
+  local b="$BACKUP_DIR/haproxy.cfg.$STAMP.bak"
+  if [[ -f "$CONFIG" ]]; then
+    cp -a "$CONFIG" "$b"
+  else
+    : > "$b"
+  fi
+  echo "$b"
+}
+
+haproxy_check() { haproxy -c -f "$CONFIG"; }
+
+restart_or_rollback() {
+  local backup="$1"
+
+  info "Checking HAProxy config..."
+  if ! haproxy_check; then
+    info "Config is invalid. Restoring backup..."
+    cp -a "$backup" "$CONFIG"
+    die "Changes were NOT applied."
+  fi
+
+  info "Restarting HAProxy..."
+  if ! systemctl restart haproxy; then
+    info "Restart failed. Restoring backup..."
+    cp -a "$backup" "$CONFIG"
+    systemctl restart haproxy || true
+    die "HAProxy did not restart. Backup restored."
+  fi
+
+  ok "HAProxy restarted successfully."
+}
+
+normalize_header() {
+  local backup
+  backup="$(backup_config)"
+  local listens
+  listens="$(extract_listens_only)"
+  write_config_with_header_and_listens "$listens"
+  restart_or_rollback "$backup"
+  ok "Config header set to your preferred template."
+}
+
+list_tunnels() {
+  [[ -f "$CONFIG" ]] || die "Config not found: $CONFIG"
+  echo
+  echo "----- Current tunnels -----"
+  awk '
+    /^listen[[:space:]]+port_[0-9]+/ {in=1}
+    in {print}
+  ' "$CONFIG"
+  echo "---------------------------"
+  echo
+}
+
+add_tunnel() {
+  read -r -p "Local listen port (on proxy server): " local_port
+  validate_port "$local_port" || die "Invalid local port."
+
+  read -r -p "Destination IP/host: " dest_host
+  [[ -n "$dest_host" ]] || die "Destination host is empty."
+
+  read -r -p "Destination port: " dest_port
+  validate_port "$dest_port" || die "Invalid destination port."
+
+  if grep -qE "^[[:space:]]*bind[[:space:]]+\*:${local_port}\b" "$CONFIG" 2>/dev/null; then
+    die "A tunnel with local port $local_port already exists."
+  fi
+
+  local backup
+  backup="$(backup_config)"
+
+  local listens
+  listens="$(extract_listens_only)"
+
+  listens+=$'\n'
+  listens+="listen port_${local_port}"$'\n'
+  listens+="    bind *:${local_port}"$'\n'
+  listens+="    server s${local_port} ${dest_host}:${dest_port} check inter 2s fall 3 rise 2"$'\n'
+
+  write_config_with_header_and_listens "$listens"
+  restart_or_rollback "$backup"
+  ok "Added: ${local_port} -> ${dest_host}:${dest_port}"
+}
+
+delete_tunnel() {
+  read -r -p "Local port to delete: " local_port
+  validate_port "$local_port" || die "Invalid local port."
+
+  [[ -f "$CONFIG" ]] || die "Config not found: $CONFIG"
+  grep -qE "^listen[[:space:]]+port_${local_port}\b" "$CONFIG" || die "No tunnel found for port $local_port."
+
+  local backup
+  backup="$(backup_config)"
+
+  awk -v p="port_${local_port}" '
+    BEGIN{skip=0}
+    $1=="listen" && $2==p {skip=1; next}
+    $1=="listen" && $2 ~ /^port_[0-9]+$/ {skip=0}
+    skip==0 {print}
+  ' "$CONFIG" > "$TMP"
+
+  cp -a "$TMP" "$CONFIG"
+  restart_or_rollback "$backup"
+  ok "Deleted tunnel for port $local_port"
+}
+
+edit_tunnel() {
+  read -r -p "Existing local port to edit: " old_local
+  validate_port "$old_local" || die "Invalid port."
+
+  grep -qE "^listen[[:space:]]+port_${old_local}\b" "$CONFIG" || die "No tunnel found for port $old_local."
+
+  read -r -p "New local port (press Enter to keep ${old_local}): " new_local
+  if [[ -z "${new_local}" ]]; then new_local="$old_local"; fi
+  validate_port "$new_local" || die "Invalid new local port."
+
+  read -r -p "New destination IP/host: " new_host
+  [[ -n "$new_host" ]] || die "Destination host is empty."
+
+  read -r -p "New destination port: " new_dport
+  validate_port "$new_dport" || die "Invalid destination port."
+
+  if [[ "$old_local" != "$new_local" ]]; then
+    if grep -qE "^listen[[:space:]]+port_${new_local}\b" "$CONFIG"; then
+      die "A tunnel already exists with local port $new_local."
+    fi
+  fi
+
+  local backup
+  backup="$(backup_config)"
+
+  awk -v old="port_${old_local}" -v new="port_${new_local}" -v lp="$new_local" -v host="$new_host" -v dp="$new_dport" '
+    function print_new_block(){
+      print "listen " new
+      print "    bind *:" lp
+      print "    server s" lp " " host ":" dp " check inter 2s fall 3 rise 2"
+    }
+    $1=="listen" && $2 ~ /^port_[0-9]+$/ {
+      target=($2==old)
+      if(target){ print_new_block(); skip=1; next }
+      else { skip=0; print; next }
+    }
+    skip==1 { next }
+    { print }
+  ' "$CONFIG" > "$TMP"
+
+  cp -a "$TMP" "$CONFIG"
+  restart_or_rollback "$backup"
+  ok "Edited tunnel. Now: ${new_local} -> ${new_host}:${new_dport}"
+}
+
+restart_status() {
+  systemctl restart haproxy
+  systemctl status haproxy --no-pager
+}
+
+test_backend() {
+  read -r -p "Destination IP/host to test: " host
+  [[ -n "$host" ]] || die "Host is empty."
+  read -r -p "Destination port to test: " port
+  validate_port "$port" || die "Invalid port."
+
+  if have_cmd nc; then
+    info "Testing TCP connection (nc) to ${host}:${port} ..."
+    nc -vz "$host" "$port" || die "Connection test failed."
+    ok "Connection OK."
+  else
+    die "nc (netcat) not installed. Install: apt install netcat-openbsd"
+  fi
+}
+
+menu() {
+  while true; do
+    echo
+    echo "========== HAProxy Tunnel Manager =========="
+    echo "1) Initialize / Normalize config header"
+    echo "2) List tunnels"
+    echo "3) Add tunnel"
+    echo "4) Edit tunnel"
+    echo "5) Delete tunnel"
+    echo "6) Restart + show status"
+    echo "7) Test backend connectivity (nc)"
+    echo "0) Exit"
+    echo "==========================================="
+    read -r -p "Choose an option: " choice
+
+    case "$choice" in
+      1) normalize_header ;;
+      2) list_tunnels ;;
+      3) add_tunnel ;;
+      4) edit_tunnel ;;
+      5) delete_tunnel ;;
+      6) restart_status ;;
+      7) test_backend ;;
+      0) ok "Bye!"; exit 0 ;;
+      *) echo "Please choose a valid option (0-7)." ;;
+    esac
+  done
+}
+
+main() {
+  need_root
+  ensure_prereqs
+  # If config doesn't exist yet, create it (header only)
+  if [[ ! -f "$CONFIG" ]]; then
+    info "Config not found. Creating a new one..."
+    write_config_with_header_and_listens ""
+    systemctl restart haproxy || true
+  fi
+  menu
+}
+
+main
